@@ -76,6 +76,28 @@ describe("River-style Fireworks dashboard", () => {
 		p.handleInput("\t");
 		assert.ok(view().includes("\x1b[7m Week "));
 	});
+	it("distinguishes pending model prices from unavailable prices", t => {
+		const p = panel();
+		t.after(() => p.destroy());
+		const data = sample();
+		data.report!.tokens!.byModel[0].spendUsd = null;
+		p.handleInput("\t"); p.handleInput("\t");
+		for (const [price, symbol] of [[undefined, "…"], [null, "—"]] as const) {
+			data.report!.spendUsd = price;
+			p.setState(data);
+			for (const w of [42, 90]) assert.ok(p.render(w).find(s => s.includes("model-0"))?.includes(symbol));
+		}
+	});
+	it("prioritizes the error over chrome at one row or two columns", t => {
+		for (const [width, rows] of [[80, 1], [2, 6], [1, 1]]) {
+			const p = panel(rows);
+			t.after(() => p.destroy());
+			p.setState({ asOf: new Date(), error: "Denied" });
+			const lines = p.render(width);
+			assert.ok(lines.length <= rows && lines.every(s => visibleWidth(s) <= width));
+			assert.match(lines.join(""), /D/);
+		}
+	});
 	it("formats only visible table rows and resets scroll on navigation", t => {
 		let calls = 0;
 		const p = panel(20, { ...theme, bold: (s: string) => { calls++; return s; } } as Theme);

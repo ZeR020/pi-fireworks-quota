@@ -23,7 +23,7 @@ function bar(theme: Theme, percentage: number, size: number, color: "accent" | "
 }
 
 // Fixed-height rows let us format only the visible slice, even on narrow terminals.
-function modelTable(theme: Theme, usage: NonNullable<Report["tokens"]>, width: number) {
+function modelTable(theme: Theme, usage: NonNullable<Report["tokens"]>, width: number, pricing: boolean) {
 	const numbers = (input: string, output: string, cache: string, spend: string) =>
 		`${input.padStart(8)}  ${output.padStart(8)}  ${cache.padStart(5)}  ${spend.padStart(10)}`;
 	const labels = numbers("Input", "Output", "Cache", "Spend");
@@ -38,7 +38,7 @@ function modelTable(theme: Theme, usage: NonNullable<Report["tokens"]>, width: n
 		for (let i = Math.floor(start / stride); i < rows.length && i * stride < start + room; i++) {
 			const row = rows[i];
 			const name = shortModelName(row.model);
-			const amount = money(row.spendUsd);
+			const amount = pricing ? "…" : money(row.spendUsd);
 			const input = formatTokens(row.promptTokens), output = formatTokens(row.completionTokens);
 			const cache = pct(100 * row.cachedPromptTokens / row.promptTokens);
 			const share = usage.totalTokens ? 100 * (row.promptTokens + row.completionTokens) / usage.totalTokens : 0;
@@ -60,7 +60,8 @@ function modelTable(theme: Theme, usage: NonNullable<Report["tokens"]>, width: n
 
 export function dashboard(theme: Theme, state: DashboardState, tab: typeof tabs[number], period: UsagePeriod,
 	scroll: number, columns: number, height: number, loading?: string[]) {
-	const width = Math.max(1, columns - 4);
+	const inset = columns > 4 ? "  " : "";
+	const width = Math.max(1, columns - 2 * inset.length);
 	const title = (s: string) => theme.fg("accent", theme.bold(s));
 	const muted = (s: string) => theme.fg("muted", s);
 	const heading = [title("Fireworks AI"), "", navigation(theme, tabs, tab, width)];
@@ -126,10 +127,11 @@ export function dashboard(theme: Theme, state: DashboardState, tab: typeof tabs[
 		}
 	} else if (!usage.byModel.length) body.push(muted("No usage in this period"));
 	else {
-		table = modelTable(theme, usage, width);
+		table = modelTable(theme, usage, width, report.spendUsd === undefined);
 		heading.push(...table.header);
 	}
 	if (heading.length + 3 > height) heading.splice(0, heading.length, title(`${tab}  ${tab === "Account" ? "" : PERIOD_LABEL[period]}`));
+	if (height === 1 || columns <= 4) heading.length = 0;
 	const room = Math.max(1, height - heading.length - 2);
 	const maxScroll = Math.max(0, (table?.length ?? body.length) - room);
 	const start = Math.min(maxScroll, scroll);
@@ -141,5 +143,5 @@ export function dashboard(theme: Theme, state: DashboardState, tab: typeof tabs[
 	const status = !loading && gap >= 4 ? footer + " ".repeat(gap) + stamp : footer;
 	const visible = table ? table.slice(start, room) : body.slice(start, start + room);
 	const lines = [...heading, ...visible, "", muted(status)].slice(0, height);
-	return { maxScroll, lines: lines.map(line => truncateToWidth(`  ${line}`, columns)) };
+	return { maxScroll, lines: lines.map(line => truncateToWidth(inset + line, columns)) };
 }
