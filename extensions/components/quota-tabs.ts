@@ -1,317 +1,145 @@
+// Adapted from ZeR020/pi-river's river-dashboard.ts (MIT, © 2026 ZeR020).
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import {
-	formatRangeLabel,
-	formatTokens,
-	formatUsd,
-	PERIOD_LABEL,
-	severityFromPercent,
-	shortModelName,
-	type UsagePeriod,
-	USAGE_PERIODS,
-} from "../../src/format";
-import type { FireworksQuotaSnapshot, PeriodUsage } from "../../src/types";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { calendarPeriods, formatTokens, formatUsd, PERIOD_LABEL, periodRangeUtc, shortModelName, type UsagePeriod } from "../../src/format";
+import type { DashboardState, Report } from "../../src/types";
 
-function labelValue(
-	label: string,
-	value: string,
-	maxWidth: number,
-	theme: Theme,
-): string {
-	return truncateToWidth(
-		`  ${theme.fg("dim", label.padEnd(12))} ${value}`,
-		maxWidth,
-	);
+export const tabs = ["Overview", "Tokens", "Models", "Account"] as const;
+const periods = calendarPeriods.map(p => PERIOD_LABEL[p]);
+const date = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+const time = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
+const money = (n?: number | null) => n === undefined ? "…" : n === null ? "—" : formatUsd(n);
+const pct = (n: number) => Number.isFinite(n) ? `${Math.round(n)}%` : "—";
+
+function navigation(theme: Theme, items: readonly string[], current: string, width: number) {
+	const active = theme.bg("selectedBg", theme.fg("accent", theme.bold(` ${current} `)));
+	const line = items.map(item => item === current ? active : theme.fg("muted", ` ${item} `)).join("  ");
+	return visibleWidth(line) <= width ? line : `‹ ${active} ›`;
 }
 
-function fillBar(
-	pct: number,
-	width: number,
-	theme: Theme,
-	color: "accent" | "success" | "warning" | "error" | "dim" = "accent",
-): string {
-	const clamped = Math.max(0, Math.min(100, pct));
-	const filled = Math.round((clamped / 100) * width);
-	let s = "";
-	for (let i = 0; i < width; i++) {
-		s += i < filled ? theme.fg(color, "█") : theme.fg("dim", "░");
-	}
-	return s;
+function bar(theme: Theme, percentage: number, size: number, color: "accent" | "success") {
+	const filled = Math.max(0, Math.min(size, Math.round(size * percentage / 100)));
+	return theme.fg(color, "█".repeat(filled)) + theme.fg("dim", "░".repeat(size - filled));
 }
 
-function padLeft(s: string, w: number): string {
-	return s.length >= w ? s.slice(0, w) : s.padStart(w);
+// Fixed-height rows let us format only the visible slice, even on narrow terminals.
+function modelTable(theme: Theme, usage: NonNullable<Report["tokens"]>, width: number) {
+	const numbers = (input: string, output: string, cache: string, spend: string) =>
+		`${input.padStart(8)}  ${output.padStart(8)}  ${cache.padStart(5)}  ${spend.padStart(10)}`;
+	const labels = numbers("Input", "Output", "Cache", "Spend");
+	const nameWidth = Math.min(34, width - labels.length - 16);
+	const stacked = nameWidth < 13;
+	const size = Math.min(16, width - nameWidth - labels.length - 9);
+	const header = stacked ? [] : [theme.fg("muted", `${"Model".padEnd(nameWidth)}  ${labels}  Token share`), theme.fg("dim", "─".repeat(width))];
+	const stride = !stacked ? 1 : width >= 32 ? 4 : 6;
+	const rows = usage.byModel;
+	function slice(start: number, room: number) {
+		const body: string[] = [];
+		for (let i = Math.floor(start / stride); i < rows.length && i * stride < start + room; i++) {
+			const row = rows[i];
+			const name = shortModelName(row.model);
+			const amount = money(row.spendUsd);
+			const input = formatTokens(row.promptTokens), output = formatTokens(row.completionTokens);
+			const cache = pct(100 * row.cachedPromptTokens / row.promptTokens);
+			const share = usage.totalTokens ? 100 * (row.promptTokens + row.completionTokens) / usage.totalTokens : 0;
+			if (stacked) {
+				const space = Math.max(1, width - amount.length - 1);
+				body.push(`${theme.bold(truncateToWidth(name, space, "…", true))} ${amount}`);
+				const details = [`In ${input}`, `Out ${output}`, `Cache ${cache}`, `Share ${pct(share)}`];
+				const lines = stride === 6 ? details : [details.slice(0, 2).join("  "), details.slice(2).join("  ")];
+				body.push(...lines.map(s => theme.fg("muted", s)), "");
+			} else {
+				const label = theme.bold(truncateToWidth(name, nameWidth, "…", true));
+				body.push(`${label}  ${numbers(input, output, cache, amount)}  ${bar(theme, share, size, "accent")} ${pct(share).padStart(4)}`);
+			}
+		}
+		return body.slice(start % stride, start % stride + room);
+	}
+	return { header, length: rows.length * stride, slice };
 }
 
-function padRight(s: string, w: number): string {
-	return s.length >= w ? s.slice(0, w) : s.padEnd(w);
-}
-
-export function renderBalanceTab(
-	snap: FireworksQuotaSnapshot,
-	contentWidth: number,
-	maxWidth: number,
-	theme: Theme,
-): string[] {
-	const lines: string[] = [""];
-	const w = Math.min(40, Math.max(20, contentWidth - 30));
-
-	lines.push(
-		truncateToWidth(`  ${theme.fg("accent", theme.bold("Credits"))}`, maxWidth),
-	);
-	lines.push(
-		labelValue(
-			"Remaining",
-			snap.balanceUsd === null ? "unavailable" : formatUsd(snap.balanceUsd),
-			maxWidth,
-			theme,
-		),
-	);
-
-	lines.push("");
-	lines.push(
-		truncateToWidth(
-			`  ${theme.fg("accent", theme.bold("Month spend"))}`,
-			maxWidth,
-		),
-	);
-	const spend = snap.models.month.spendUsd;
-	const budget = snap.monthBudgetUsd;
-	if (spend === null) {
-		lines.push(labelValue("Spent", "unavailable", maxWidth, theme));
-	} else if (budget && budget > 0) {
-		const usedPct = Math.min(100, (spend / budget) * 100);
-		const left = Math.max(0, 100 - usedPct);
-		const sev = severityFromPercent(left);
-		lines.push(
-			truncateToWidth(
-				`  ${fillBar(left, w, theme, sev)} ${theme.fg(sev, `${Math.round(left)}% left`)}`,
-				maxWidth,
-			),
-		);
-		lines.push(
-			labelValue(
-				"Spent",
-				`${formatUsd(spend)} of ${formatUsd(budget)}`,
-				maxWidth,
-				theme,
-			),
-		);
-	} else {
-		lines.push(labelValue("Spent", formatUsd(spend), maxWidth, theme));
+export function dashboard(theme: Theme, state: DashboardState, tab: typeof tabs[number], period: UsagePeriod,
+	scroll: number, columns: number, height: number, loading?: string[]) {
+	const width = Math.max(1, columns - 4);
+	const title = (s: string) => theme.fg("accent", theme.bold(s));
+	const muted = (s: string) => theme.fg("muted", s);
+	const heading = [title("Fireworks AI"), "", navigation(theme, tabs, tab, width)];
+	const body: string[] = [];
+	const { report, account, asOf } = state;
+	const usage = report?.tokens;
+	let table: ReturnType<typeof modelTable> | undefined;
+	if (tab !== "Account") {
+		const { start, end } = periodRangeUtc(period, asOf);
+		const dates = date.formatRange(start, new Date(end.getTime() - 1)).replaceAll(" ", " ") + " UTC";
+		if (width >= dates.length + 16) heading[0] += " ".repeat(width - dates.length - 12) + muted(dates);
+		else if (height >= 14) heading.push(...wrapTextWithAnsi(muted(dates), Math.max(width, 12)));
+		if (height >= 21) heading.push("");
+		heading.push(navigation(theme, periods, PERIOD_LABEL[period], width));
 	}
-	return lines;
-}
-
-export function renderTokensTab(
-	snap: FireworksQuotaSnapshot,
-	maxWidth: number,
-	theme: Theme,
-): string[] {
-	const m = snap.models.month;
-	const lines: string[] = [""];
-	lines.push(
-		truncateToWidth(
-			`  ${theme.fg("accent", theme.bold("Usage (this month)"))}`,
-			maxWidth,
-		),
-	);
-	lines.push(
-		labelValue(
-			"Range",
-			formatRangeLabel(m.rangeStart, m.rangeEnd),
-			maxWidth,
-			theme,
-		),
-	);
-	lines.push(labelValue("Total", formatTokens(m.totalTokens), maxWidth, theme));
-	lines.push(
-		labelValue(
-			"Spend",
-			m.spendUsd === null ? "unavailable" : formatUsd(m.spendUsd),
-			maxWidth,
-			theme,
-		),
-	);
-	lines.push(
-		labelValue("Prompt", formatTokens(m.promptTokens), maxWidth, theme),
-	);
-	lines.push(
-		labelValue("Completion", formatTokens(m.completionTokens), maxWidth, theme),
-	);
-	lines.push(
-		labelValue("Cached", formatTokens(m.cachedPromptTokens), maxWidth, theme),
-	);
-	lines.push(
-		labelValue(
-			"Uncached",
-			formatTokens(m.uncachedPromptTokens),
-			maxWidth,
-			theme,
-		),
-	);
-	if (m.promptTokens > 0) {
-		const hit = Math.round((m.cachedPromptTokens / m.promptTokens) * 100);
-		lines.push(labelValue("Cache hit", `${hit}%`, maxWidth, theme));
+	heading.push("");
+	const field = (name: string, value: string) => {
+		const left = name.padEnd(Math.min(24, Math.max(17, Math.floor(width / 3))));
+		if (left.length + 2 + visibleWidth(value) <= width) body.push(`${muted(left)}  ${value}`);
+		else body.push(muted(name), ...wrapTextWithAnsi(value, width));
+	};
+	const metrics = (items: [string, string][]) => {
+		const size = Math.floor(width / items.length);
+		if (items.some(([label, value]) => Math.max(label.length, visibleWidth(value)) + 2 > size)) {
+			for (const [label, value] of items) field(label, theme.bold(value));
+		} else {
+			body.push(muted(items.map(([name]) => name.toUpperCase().padEnd(size)).join("")),
+				items.map(([, value]) => theme.bold(value) + " ".repeat(size - visibleWidth(value))).join(""));
+		}
+		body.push("", theme.fg("dim", "─".repeat(width)), "");
+	};
+	const error = (s: string) => body.push(...wrapTextWithAnsi(theme.fg("error", s), width));
+	if (state.error) error(state.error);
+	else if (loading) body.push(...loading);
+	else if (tab === "Account" && account) {
+		if (account.email) field("Email", account.email);
+		field("Account ID", account.id);
+		if (account.state) field("Status", theme.fg(account.state === "READY" ? "success" : "warning", `● ${account.state}`));
+		body.push("", title("Authentication"));
+		field("API key", state.keyTail ?? "—");
+		body.push("", title("Limits"));
+		field("Requests / minute", state.serverlessRpmMax?.toLocaleString() ?? "—");
+	} else if (tab === "Overview") {
+		metrics([["Balance", theme.fg("success", money(state.balanceUsd))], ["Spent", theme.fg("warning", money(report?.spendUsd))],
+			["Monthly limit", money(state.monthBudgetUsd)]]);
+		if (period === "month" && state.monthBudgetUsd && report?.spendUsd != null)
+			field("Budget left", money(Math.max(0, state.monthBudgetUsd - report.spendUsd)));
+		if (usage) {
+			field("Total tokens", formatTokens(usage.totalTokens));
+			field("Models used", String(usage.byModel.length));
+		}
+		if (report?.error) error(report.error);
+	} else if (!usage) error(report?.error ?? "Usage unavailable");
+	else if (tab === "Tokens") {
+		metrics([["Total tokens", formatTokens(usage.totalTokens)], ["Input", formatTokens(usage.promptTokens)], ["Output", formatTokens(usage.completionTokens)]]);
+		body.push(title("Cache efficiency"));
+		if (!usage.promptTokens) body.push(muted("No input tokens in this period"));
+		else {
+			const hit = 100 * usage.cachedPromptTokens / usage.promptTokens;
+			body.push(`${bar(theme, hit, Math.max(1, Math.min(54, width - 8)), "success")}  ${pct(hit)}`, "");
+			field("Cached", formatTokens(usage.cachedPromptTokens));
+			field("Uncached", formatTokens(usage.uncachedPromptTokens));
+		}
+	} else if (!usage.byModel.length) body.push(muted("No usage in this period"));
+	else {
+		table = modelTable(theme, usage, width);
+		heading.push(...table.header);
 	}
-	lines.push("");
-	lines.push(theme.fg("dim", "  Per-model → Models tab  (←/→ period)"));
-	return lines;
-}
-
-export function renderModelsTab(
-	usage: PeriodUsage | undefined,
-	period: UsagePeriod,
-	contentWidth: number,
-	maxWidth: number,
-	theme: Theme,
-	loading = false,
-	error: string | null = null,
-): string[] {
-	const lines: string[] = [""];
-
-	// Period switcher
-	const chips = USAGE_PERIODS.map((p) => {
-		const label = ` ${PERIOD_LABEL[p]} `;
-		return p === period
-			? theme.bg("selectedBg", theme.fg("accent", theme.bold(label)))
-			: theme.fg("dim", label);
-	});
-	lines.push(truncateToWidth(`  ${chips.join("  ")}`, maxWidth));
-
-	if (error) {
-		lines.push("");
-		lines.push(
-			...wrapTextWithAnsi(theme.fg("error", `  ${error}`), maxWidth),
-		);
-		return lines;
-	}
-
-	if (loading || !usage) {
-		lines.push("");
-		lines.push(theme.fg("muted", "  Loading period…"));
-		return lines;
-	}
-
-	// Summary strip
-	const range = formatRangeLabel(usage.rangeStart, usage.rangeEnd);
-	const spendLabel =
-		usage.spendUsd === null ? "unavailable" : formatUsd(usage.spendUsd);
-	lines.push(
-		truncateToWidth(
-			`  ${theme.fg("dim", range)}  ·  ${theme.bold(formatTokens(usage.totalTokens))} tok  ·  ${theme.bold(spendLabel)}`,
-			maxWidth,
-		),
-	);
-	lines.push("");
-
-	if (usage.byModel.length === 0) {
-		lines.push(theme.fg("dim", "  No serverless usage in this period"));
-		return lines;
-	}
-
-	// Column layout (plain widths; color applied after padding)
-	const names = usage.byModel.map((m) => shortModelName(m.model));
-	const nameW = Math.min(22, Math.max(10, ...names.map((n) => n.length)));
-	const tokW = 8;
-	const spendW = 8;
-	const pctW = 4;
-	// Remaining width for share bar: total usable ≈ contentWidth - gutters - fixed cols
-	const fixed = 2 + nameW + 2 + tokW + 2 + spendW + 2 + pctW + 1;
-	const shareBarW = Math.max(8, Math.min(18, contentWidth - fixed));
-
-	// Header
-	const header = `  ${padRight("MODEL", nameW)}  ${padLeft("TOKENS", tokW)}  ${padLeft("SPEND", spendW)}  ${padRight("SHARE", shareBarW + pctW + 1)}`;
-	lines.push(truncateToWidth(theme.fg("dim", theme.bold(header)), maxWidth));
-	lines.push(
-		truncateToWidth(
-			theme.fg(
-				"dim",
-				`  ${"─".repeat(Math.max(0, Math.min(contentWidth - 2, nameW + tokW + spendW + shareBarW + pctW + 8)))}`,
-			),
-			maxWidth,
-		),
-	);
-
-	const totalSpend = Math.max(0, usage.spendUsd ?? 0);
-	const totalTok = Math.max(0, usage.totalTokens);
-
-	for (const m of usage.byModel) {
-		const name = shortModelName(m.model);
-		const tok = m.promptTokens + m.completionTokens;
-		const spendStr = m.spendUsd !== null ? formatUsd(m.spendUsd) : "—";
-		let sharePct = 0;
-		if (m.spendUsd !== null && totalSpend > 0)
-			sharePct = (m.spendUsd / totalSpend) * 100;
-		else if (totalTok > 0) sharePct = (tok / totalTok) * 100;
-		const cachePct =
-			m.promptTokens > 0
-				? Math.round((m.cachedPromptTokens / m.promptTokens) * 100)
-				: 0;
-
-		let shareColor: "accent" | "success" | "dim" = "dim";
-		if (sharePct >= 50) shareColor = "accent";
-		else if (sharePct >= 20) shareColor = "success";
-		const shareBar = fillBar(sharePct, shareBarW, theme, shareColor);
-		const pctLabel = theme.fg("dim", padLeft(`${Math.round(sharePct)}%`, pctW));
-
-		// Row 1: columns
-		lines.push(
-			truncateToWidth(
-				`  ${theme.fg("accent", theme.bold(padRight(name, nameW)))}  ${padLeft(formatTokens(tok), tokW)}  ${padLeft(spendStr, spendW)}  ${shareBar}${pctLabel}`,
-				maxWidth,
-			),
-		);
-
-		// Row 2: in/out + cache %
-		const detail = `in ${formatTokens(m.promptTokens)}  out ${formatTokens(m.completionTokens)}  cache ${cachePct}%`;
-		lines.push(
-			truncateToWidth(
-				`  ${"".padEnd(nameW)}  ${theme.fg("dim", detail)}`,
-				maxWidth,
-			),
-		);
-		lines.push(""); // breathing room between models
-	}
-
-	// drop trailing blank
-	if (lines.at(-1) === "") lines.pop();
-	return lines;
-}
-
-export function renderAccountTab(
-	snap: FireworksQuotaSnapshot,
-	maxWidth: number,
-	theme: Theme,
-): string[] {
-	const lines: string[] = [""];
-	lines.push(
-		truncateToWidth(`  ${theme.fg("accent", theme.bold("Account"))}`, maxWidth),
-	);
-	lines.push(labelValue("Email", snap.account.email || "—", maxWidth, theme));
-	lines.push(labelValue("ID", snap.account.id, maxWidth, theme));
-	lines.push(labelValue("State", snap.account.state || "—", maxWidth, theme));
-	lines.push("");
-	lines.push(
-		truncateToWidth(`  ${theme.fg("accent", theme.bold("API key"))}`, maxWidth),
-	);
-	lines.push(labelValue("Key", snap.keyTail, maxWidth, theme));
-	lines.push("");
-	lines.push(
-		truncateToWidth(
-			`  ${theme.fg("accent", theme.bold("Rate limit"))}`,
-			maxWidth,
-		),
-	);
-	lines.push(
-		labelValue(
-			"Serverless",
-			snap.serverlessRpmMax !== null
-				? `${snap.serverlessRpmMax.toLocaleString()} RPM max`
-				: "unavailable",
-			maxWidth,
-			theme,
-		),
-	);
-	return lines;
+	if (heading.length + 3 > height) heading.splice(0, heading.length, title(`${tab}  ${tab === "Account" ? "" : PERIOD_LABEL[period]}`));
+	const room = Math.max(1, height - heading.length - 2);
+	const maxScroll = Math.max(0, (table?.length ?? body.length) - room);
+	const start = Math.min(maxScroll, scroll);
+	const controls = ["Tab Switch", ...(tab === "Account" ? [] : ["←/→ Period"]), ...(maxScroll ? ["↑/↓ Scroll"] : []), "R Refresh", "Esc Close"];
+	const hint = controls.join("    ");
+	const footer = visibleWidth(hint) <= width ? hint : `Tab  ${tab === "Account" ? "" : "←/→  "}${maxScroll ? "↑/↓  " : ""}R  Esc`;
+	const stamp = `As of ${time.format(asOf)}`;
+	const gap = width - visibleWidth(footer) - visibleWidth(stamp);
+	const status = !loading && gap >= 4 ? footer + " ".repeat(gap) + stamp : footer;
+	const visible = table ? table.slice(start, room) : body.slice(start, start + room);
+	const lines = [...heading, ...visible, "", muted(status)].slice(0, height);
+	return { maxScroll, lines: lines.map(line => truncateToWidth(`  ${line}`, columns)) };
 }

@@ -3,14 +3,13 @@ import { after, afterEach, describe, it } from "node:test";
 import { createServer, type Server } from "node:http";
 
 const calls: Array<{ url: string; auth?: string }> = [];
-let responder:
-	| ((url: string) => { status?: number; body: unknown } | undefined)
-	| undefined;
+type Response = { status?: number; body: unknown };
+let responder: ((url: string) => Response | Promise<Response>) | undefined;
 
-const server: Server = createServer((req, res) => {
+const server: Server = createServer(async (req, res) => {
 	const url = req.url ?? "/";
 	calls.push({ url, auth: req.headers.authorization });
-	const r = responder?.(url);
+	const r = await responder?.(url);
 	if (!r) {
 		res.writeHead(500, { "content-type": "application/json" });
 		res.end(JSON.stringify({ message: `no stub for ${url}` }));
@@ -46,6 +45,11 @@ const range = {
 	endIso: "2026-10-31",
 };
 
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>(done => { resolve = done; });
+	return { resolve, promise };
+}
 describe("rest control plane", () => {
 	it("resolves the account via GET /v1/accounts with Bearer auth", async () => {
 		responder = () => ({
@@ -213,5 +217,83 @@ describe("rest control plane", () => {
 		assert.equal(result.data.totalTokens, 144);
 		assert.equal(result.data.spendUsd, denied ? null : 24);
 		assert.deepEqual(result.data.byModel.map(m => m.spendUsd), [null, null, denied ? null : 12]);
+	});
+	it("renders before billing, reuses pending and settled periods, suppresses late results", { timeout: 3000 }, async t => {
+		const { loadDashboard } = await import("../src/fireworks-api");
+		assert.equal(typeof loadDashboard, "function");
+		const controller = new AbortController();
+		const bill = deferred<Response>();
+		const started = deferred<void>();
+		const ready = deferred<void>();
+		const finished = deferred<void>();
+		t.after(() => { controller.abort(); bill.resolve({ body: {} }); });
+		responder = url => {
+			if (url === "/v1/accounts") return { body: { accounts: [{ name: "accounts/a" }] } };
+			if (url.includes("billing/summary")) { started.resolve(); return bill.promise; }
+			if (url.includes("billingUsage")) return { body: { serverlessCosts: [{ promptTokens: 42 }] } };
+			return { status: 403, body: {} };
+		};
+		let updates = 0;
+		const select = loadDashboard("test", controller.signal, state => {
+			updates++;
+			if (state.report?.tokens?.totalTokens === 42 && state.balanceUsd === null && state.monthBudgetUsd === null) ready.resolve();
+			if (state.report?.spendUsd === 3) finished.resolve();
+		});
+		await Promise.all([started.promise, ready.promise]);
+		assert.equal(calls.length, 5);
+		select("month");
+		bill.resolve({ body: { lineItems: [{ totalCost: { units: 3 } }] } });
+		await finished.promise;
+		select("month");
+		assert.equal(calls.length, 5);
+		select("week");
+		controller.abort();
+		const count = updates;
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(updates, count);
+	});
+	it("retries only the transient billing window, never a permanent denial", async () => {
+		responder = () => calls.length === 1 ? { status: 503, body: {} } : { body: { lineItems: [] } };
+		assert.equal((await fetchSpendUsd("test", "accounts/a", range)).totalUsd, 0);
+		assert.equal(calls.length, 2);
+		responder = () => ({ status: 403, body: {} });
+		await assert.rejects(fetchSpendUsd("test", "accounts/a", range));
+		assert.equal(calls.length, 3);
+	});
+	it("does not leak an echoed credential through an error", async () => {
+		responder = () => ({ status: 401, body: { message: "invalid fw_secret_123" } });
+		await assert.rejects(resolveAccount("fw_secret_123"), e => e instanceof Error && !e.message.includes("fw_secret_123"));
+	});
+	it("isolates late errors, shares in-flight periods and skips superseded long-range selections", { timeout: 3000 }, async t => {
+		const { loadDashboard } = await import("../src/fireworks-api");
+		const controller = new AbortController();
+		const pending = deferred<Response>(), started = deferred<void>(), loaded = deferred<void>();
+		const returned = deferred<void>();
+		t.after(() => { controller.abort(); pending.resolve({ body: {} }); });
+		let tokenCalls = 0, displayed = "";
+		responder = url => {
+			if (url === "/v1/accounts") return { body: { accounts: [{ name: "accounts/a" }] } };
+			if (!url.includes("billingUsage")) return { body: {} };
+			if (++tokenCalls === 1) return { body: { serverlessCosts: [{ promptTokens: 42 }] } };
+			started.resolve();
+			return pending.promise;
+		};
+		const select = loadDashboard("test", controller.signal, ({ report }) => {
+			displayed = report?.error ?? String(report?.tokens?.totalTokens);
+			if (displayed === "42") loaded.resolve();
+			if (displayed === "week failed") returned.resolve();
+		});
+		await loaded.promise;
+		select("90d"); select("365d"); select("week");
+		await started.promise;
+		select("month"); select("week"); select("month");
+		pending.resolve({ status: 403, body: { message: "week failed" } });
+		await resolveAccount("barrier"); // a full loopback round trip after releasing the response
+		assert.equal(displayed, "42");
+		select("week");
+		await returned.promise;
+		select("month");
+		assert.equal(displayed, "42");
+		assert.equal(tokenCalls, 2);
 	});
 });

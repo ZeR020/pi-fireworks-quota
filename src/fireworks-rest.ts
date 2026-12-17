@@ -1,5 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { setTimeout as delay } from "node:timers/promises";
 import { moneyToNumber, shortModelName } from "./format";
 import type { ModelUsage } from "./types";
 
@@ -61,7 +62,7 @@ function get<T>(
 							// non-JSON error body
 						}
 						const err = new Error(
-							detail || `Fireworks API error (HTTP ${status})`,
+							String(detail).replaceAll(apiKey, "[redacted]") || `Fireworks API error (HTTP ${status})`,
 						);
 						// 4xx (except 429) are permanent — retrying wastes seconds.
 						if (status < 500 && status !== 429) {
@@ -83,6 +84,16 @@ function get<T>(
 	});
 }
 
+// Retry only the affected billing window, never the whole historical report.
+async function billing<T>(path: string, key: string, signal?: AbortSignal): Promise<T> {
+	for (let attempt = 0; ; attempt++) {
+		try { return await get<T>(path, key, signal); }
+		catch (err) {
+			if (signal?.aborted || attempt >= 2 || (err as { permanent?: boolean }).permanent) throw err;
+			await delay(200 * (attempt + 1), undefined, { signal });
+		}
+	}
+}
 function query(params: Record<string, string>): string {
 	const s = new URLSearchParams(params).toString();
 	return s ? `?${s}` : "";
@@ -255,7 +266,7 @@ export async function fetchSpendUsd(
 	let totalUsd = 0;
 	await windows(range, async (startTime, endTime) => {
 		const path = `/v1/accounts/${lastPart(accountName)}/billing/summary${query({ startTime, endTime })}`;
-		const { lineItems } = await get<{ lineItems?: Array<{
+		const { lineItems } = await billing<{ lineItems?: Array<{
 			groupingKey?: string; groupingValue?: string; totalCost?: MoneyJson | null;
 		}> }>(path, apiKey, signal);
 		const items = lineItems ?? [];
