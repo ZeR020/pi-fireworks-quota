@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
 import { createServer, type Server } from "node:http";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 const calls: Array<{ url: string; auth?: string }> = [];
 type Response = { status?: number; body: unknown };
@@ -296,4 +297,43 @@ describe("rest control plane", () => {
 		assert.equal(displayed, "42");
 		assert.equal(tokenCalls, 2);
 	});
+});
+
+const { registerQuotasCommand } = await import("../extensions/command");
+const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+registerQuotasCommand({ registerCommand(name, command) { commands.set(name, command); } } as ExtensionAPI);
+
+it("registers only /fw and filters labeled completions after Space", async () => {
+	assert.deepEqual([...commands.keys()], ["fw"]);
+	const complete = commands.get("fw")!.getArgumentCompletions!;
+	for (const prefix of ["", "te", " test-k"]) {
+		const items = await complete(prefix);
+		assert.equal(items?.[0].value, "test-key");
+		assert.match(items![0].label, /test-key/);
+		assert.match(items![0].description!, /key/i);
+	}
+	for (const prefix of ["quota", "test-key fw_secret"]) assert.equal(await complete(prefix), null);
+});
+
+it("uses the configured, prompted or scripted key without changing credentials", async () => {
+	responder = url => ({ body: url === "/v1/accounts" ? { accounts: [{ name: "accounts/example" }] } : {} });
+	let active = "fw_configured", prompted = "fw_prompted", notification = "";
+	const ctx = {
+		modelRegistry: { getApiKeyForProvider: (provider: string) => provider === "fireworks" && active },
+		ui: { custom: () => undefined, input: () => prompted, notify: (s: string) => { notification = s; } },
+	} as unknown as ExtensionCommandContext;
+	const run = (args: string) => commands.get("fw")!.handler(args, ctx);
+	for (const [args, key] of [["", active], ["test-key", prompted], ["test-key fw_inline", "fw_inline"]]) {
+		await run(args);
+		assert.equal(calls.length, 5);
+		assert.ok(calls.every(c => c.auth === `Bearer ${key}`));
+		assert.equal(JSON.parse(notification).account.id, "example");
+		assert.ok(!notification.includes(key));
+		calls.length = 0;
+	}
+	active = prompted = "";
+	await run(""); assert.match(notification, /FIREWORKS_API_KEY/);
+	await run("test-key"); assert.match(notification, /Cancelled/);
+	await run("bad"); assert.match(notification, /Usage: \/fw/);
+	assert.equal(calls.length, 0);
 });

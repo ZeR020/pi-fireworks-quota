@@ -42,37 +42,24 @@ async function showQuotaUi(ctx: ExtensionCommandContext, key: string): Promise<v
 }
 
 export function registerQuotasCommand(pi: ExtensionAPI): void {
-	pi.registerCommand("fireworks:quota", {
-		description: "Display Fireworks AI balance, spend, tokens, and limits",
-		handler: async (_args, ctx) => {
-			const apiKey = await ctx.modelRegistry.getApiKeyForProvider("fireworks");
-			if (!apiKey) {
-				const authPath = join(getAgentDir(), "auth.json");
-				ctx.ui.notify(
-					`Fireworks quota requires an API key. Add credentials to ${authPath} or set FIREWORKS_API_KEY.`,
-					"warning",
-				);
-				return;
-			}
-			await showQuotaUi(ctx, apiKey);
+	const testKey = { value: "test-key", label: "test-key", description: "Check another Fireworks API key without saving it" };
+	pi.registerCommand("fw", {
+		description: "Show Fireworks AI quota, spending, token usage and limits",
+		getArgumentCompletions(prefix) {
+			return testKey.value.startsWith(prefix.trimStart()) ? [testKey] : null;
 		},
-	});
-
-	pi.registerCommand("fireworks:test-key", {
-		description:
-			"Test a Fireworks API key's balance without switching the active key",
-		handler: async (args, ctx) => {
-			// Prefer arg when provided (scripts); otherwise prompt so the key
-			// doesn't land in the chat transcript as a slash-command arg.
-			const fromArgs = args?.trim();
-			const key =
-				fromArgs ||
-				(await ctx.ui.input("Fireworks API key to test (not saved):"))?.trim();
-			if (!key) {
-				ctx.ui.notify("Cancelled — no key entered.", "info");
+		async handler(args, ctx) {
+			const [action, supplied, extra] = args.trim().split(/\s+/);
+			if (action && (action !== testKey.value || extra)) {
+				ctx.ui.notify("Usage: /fw or /fw test-key [key]", "warning");
 				return;
 			}
-			await showQuotaUi(ctx, key);
+			const key = action
+				? supplied || (await ctx.ui.input("Fireworks API key to test (not saved):"))?.trim()
+				: await ctx.modelRegistry.getApiKeyForProvider("fireworks");
+			if (key) return showQuotaUi(ctx, key);
+			if (action) ctx.ui.notify("Cancelled — no key entered.", "info");
+			else ctx.ui.notify(`Add Fireworks credentials to ${join(getAgentDir(), "auth.json")} or set FIREWORKS_API_KEY.`, "warning");
 		},
 	});
 }
