@@ -99,28 +99,17 @@ describe("severityFromPercent", () => {
 });
 
 describe("periodRangeUtc", () => {
-	// fixed reference: 2026-07-15 12:00 UTC (a Wednesday)
-	const now = new Date(Date.UTC(2026, 6, 15, 12, 0, 0));
-
-	it("today: start of today → start of tomorrow (exclusive)", () => {
-		const r = periodRangeUtc("today", now);
-		assert.equal(r.startIso, "2026-07-15");
-		assert.equal(r.endIso, "2026-07-16");
-	});
-	it("week: 7-day window ending today", () => {
-		const r = periodRangeUtc("week", now);
-		assert.equal(r.startIso, "2026-07-09"); // d-6
-		assert.equal(r.endIso, "2026-07-16");
-	});
-	it("month: first of month → start of tomorrow", () => {
-		const r = periodRangeUtc("month", now);
-		assert.equal(r.startIso, "2026-07-01");
-		assert.equal(r.endIso, "2026-07-16");
-	});
-	it("week crossing a month boundary", () => {
-		const r = periodRangeUtc("week", new Date(Date.UTC(2026, 7, 2, 12)));
-		assert.equal(r.startIso, "2026-07-27");
-		assert.equal(r.endIso, "2026-08-03");
+	for (const [period, day, start, end] of [
+		["today", "2026-07-15", "2026-07-15", "2026-07-16"],
+		["yesterday", "2026-01-01", "2025-12-31", "2026-01-01"],
+		["week", "2026-01-01", "2025-12-29", "2026-01-02"],
+		["week", "2026-07-13", "2026-07-13", "2026-07-14"],
+		["month", "2026-07-15", "2026-07-01", "2026-07-16"],
+		["90d", "2024-03-30", "2024-01-01", "2024-03-31"],
+		["365d", "2024-12-31", "2024-01-02", "2025-01-01"],
+	] as const) it(`${period} on ${day}`, () => {
+		const r = periodRangeUtc(period, new Date(`${day}T23:59Z`));
+		assert.deepEqual([r.startIso, r.endIso], [start, end]);
 	});
 });
 

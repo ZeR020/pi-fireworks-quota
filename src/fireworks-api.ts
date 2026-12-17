@@ -117,10 +117,11 @@ export async function fetchPeriodUsage(
 	accountName: string,
 	period: UsagePeriod,
 	signal?: AbortSignal,
+	now = new Date(),
 ): Promise<PeriodResult> {
 	const combined = combineSignals(signal);
 	try {
-		const range = periodRangeUtc(period);
+		const range = periodRangeUtc(period, now);
 		// Tokens are required; billing is optional (Fireworks often 503s GetBillingSummary).
 		const emptySpend = {
 			totalUsd: null as number | null,

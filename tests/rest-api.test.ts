@@ -179,4 +179,39 @@ describe("rest control plane", () => {
 			(err: Error & { permanent?: boolean }) => err.permanent === true,
 		);
 	});
+	it("isolates accounts even when credentials share a suffix", async () => {
+		responder = () => ({ body: { accounts: [{ name: `accounts/${calls.length}` }] } });
+		await resolveAccount("first-12345678");
+		assert.equal((await resolveAccount("second-12345678")).id, "2");
+	});
+
+	for (const denied of [false, true]) it(`combines bounded yearly windows (denied billing: ${denied})`, async () => {
+		const { fetchPeriodUsage } = await import("../src/fireworks-api");
+		let bills = 0;
+		responder = url => {
+			if (url.includes("billingUsage")) return { body: { serverlessCosts: [
+				{ modelName: "a/glm", promptTokens: "8" }, { modelName: "b/glm", promptTokens: 3 },
+				{ modelName: "c/kimi", completionTokens: 1 },
+			] } };
+			if (denied && ++bills === 2) return { status: 403, body: {} };
+			return { body: { lineItems: ["glm", "kimi"].map(groupingValue => ({
+				groupingKey: "model_bucket", groupingValue, totalCost: { units: 1 },
+			})) } };
+		};
+		const result = await fetchPeriodUsage("test", "accounts/a", "365d", undefined, new Date("2026-12-31"));
+		assert.ok(result.success);
+		const windows = calls.filter(c => c.url.includes("billingUsage")).map(c => new URL(c.url, "http://localhost").searchParams);
+		assert.equal(windows.length, 12);
+		let cursor = Date.parse("2026-01-01");
+		for (const w of windows.sort((a,b) => a.get("startTime")!.localeCompare(b.get("startTime")!))) {
+			assert.equal(Date.parse(w.get("startTime")!), cursor);
+			const next = Date.parse(w.get("endTime")!);
+			assert.ok(next > cursor && next - cursor <= 31 * 86400000);
+			cursor = next;
+		}
+		assert.equal(cursor, Date.parse("2027-01-01"));
+		assert.equal(result.data.totalTokens, 144);
+		assert.equal(result.data.spendUsd, denied ? null : 24);
+		assert.deepEqual(result.data.byModel.map(m => m.spendUsd), [null, null, denied ? null : 12]);
+	});
 });
