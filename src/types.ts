@@ -37,6 +37,18 @@ export interface FireworksQuotaSnapshot {
 	models: Partial<Record<UsagePeriod, PeriodUsage>> & { month: PeriodUsage };
 }
 
+export interface Report {
+	tokens?: Omit<PeriodUsage, "period" | "rangeStart" | "rangeEnd" | "spendUsd">;
+	spendUsd?: number | null;
+	error?: string;
+}
+
+export interface DashboardState extends Partial<Omit<FireworksQuotaSnapshot, "models">> {
+	asOf: Date;
+	report?: Report;
+	error?: string;
+}
+
 export type QuotaResult =
 	| { success: true; data: FireworksQuotaSnapshot }
 	| { success: false; error: { message: string; kind: FetchErrorKind } };

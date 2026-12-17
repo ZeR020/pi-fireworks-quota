@@ -1,11 +1,8 @@
-export type UsagePeriod = "today" | "week" | "month";
-
-export const USAGE_PERIODS: UsagePeriod[] = ["today", "week", "month"];
-
+export const calendarPeriods = ["today", "yesterday", "week", "month", "90d", "365d"] as const;
+export type UsagePeriod = typeof calendarPeriods[number];
 export const PERIOD_LABEL: Record<UsagePeriod, string> = {
-	today: "Today",
-	week: "Week",
-	month: "Month",
+	today: "Today", yesterday: "Yesterday", week: "Week", month: "Month",
+	"90d": "90 Days", "365d": "365 Days",
 };
 
 export function formatUsd(value: number): string {
@@ -25,7 +22,7 @@ export function shortModelName(name: string): string {
 }
 
 export function keyTail(apiKey: string): string {
-	return apiKey.length <= 6 ? apiKey : `…${apiKey.slice(-4)}`;
+	return apiKey.length <= 6 ? "••••" : `…${apiKey.slice(-4)}`;
 }
 
 export function moneyToNumber(
@@ -41,13 +38,6 @@ export function moneyToNumber(
 	return units + nanos / 1e9;
 }
 
-export function severityFromPercent(
-	remainingPct: number,
-): "success" | "warning" | "error" {
-	if (remainingPct <= 10) return "error";
-	if (remainingPct <= 25) return "warning";
-	return "success";
-}
 
 /** UTC range; end is exclusive (start of day after last included day). */
 export function periodRangeUtc(
@@ -57,26 +47,14 @@ export function periodRangeUtc(
 	const y = now.getUTCFullYear();
 	const m = now.getUTCMonth();
 	const d = now.getUTCDate();
-	const end = new Date(Date.UTC(y, m, d + 1));
-	let start: Date;
-	if (period === "today") start = new Date(Date.UTC(y, m, d));
-	else if (period === "week") start = new Date(Date.UTC(y, m, d - 6));
-	else start = new Date(Date.UTC(y, m, 1));
+	const first = { today: d, yesterday: d - 1, week: d - (now.getUTCDay() + 6) % 7,
+		month: 1, "90d": d - 89, "365d": d - 364 };
+	const start = new Date(Date.UTC(y, m, first[period]));
+	const end = new Date(Date.UTC(y, m, period === "yesterday" ? d : d + 1));
 	return {
 		start,
 		end,
 		startIso: start.toISOString().slice(0, 10),
 		endIso: end.toISOString().slice(0, 10),
 	};
-}
-
-/** Inclusive display range (hides exclusive end day). */
-export function formatRangeLabel(
-	startIso: string,
-	endIsoExclusive: string,
-): string {
-	const end = new Date(`${endIsoExclusive}T00:00:00Z`);
-	end.setUTCDate(end.getUTCDate() - 1);
-	const endIso = end.toISOString().slice(0, 10);
-	return startIso === endIso ? startIso : `${startIso} → ${endIso}`;
 }

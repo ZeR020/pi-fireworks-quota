@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
 import { createServer, type Server } from "node:http";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 const calls: Array<{ url: string; auth?: string }> = [];
-let responder:
-	| ((url: string) => { status?: number; body: unknown } | undefined)
-	| undefined;
+type Response = { status?: number; body: unknown };
+let responder: ((url: string) => Response | Promise<Response>) | undefined;
 
-const server: Server = createServer((req, res) => {
+const server: Server = createServer(async (req, res) => {
 	const url = req.url ?? "/";
 	calls.push({ url, auth: req.headers.authorization });
-	const r = responder?.(url);
+	const r = await responder?.(url);
 	if (!r) {
 		res.writeHead(500, { "content-type": "application/json" });
 		res.end(JSON.stringify({ message: `no stub for ${url}` }));
@@ -46,6 +46,11 @@ const range = {
 	endIso: "2026-10-31",
 };
 
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>(done => { resolve = done; });
+	return { resolve, promise };
+}
 describe("rest control plane", () => {
 	it("resolves the account via GET /v1/accounts with Bearer auth", async () => {
 		responder = () => ({
@@ -179,4 +184,156 @@ describe("rest control plane", () => {
 			(err: Error & { permanent?: boolean }) => err.permanent === true,
 		);
 	});
+	it("isolates accounts even when credentials share a suffix", async () => {
+		responder = () => ({ body: { accounts: [{ name: `accounts/${calls.length}` }] } });
+		await resolveAccount("first-12345678");
+		assert.equal((await resolveAccount("second-12345678")).id, "2");
+	});
+
+	for (const denied of [false, true]) it(`combines bounded yearly windows (denied billing: ${denied})`, async () => {
+		const { fetchPeriodUsage } = await import("../src/fireworks-api");
+		let bills = 0;
+		responder = url => {
+			if (url.includes("billingUsage")) return { body: { serverlessCosts: [
+				{ modelName: "a/glm", promptTokens: "8" }, { modelName: "b/glm", promptTokens: 3 },
+				{ modelName: "c/kimi", completionTokens: 1 },
+			] } };
+			if (denied && ++bills === 2) return { status: 403, body: {} };
+			return { body: { lineItems: ["glm", "kimi"].map(groupingValue => ({
+				groupingKey: "model_bucket", groupingValue, totalCost: { units: 1 },
+			})) } };
+		};
+		const result = await fetchPeriodUsage("test", "accounts/a", "365d", undefined, new Date("2026-12-31"));
+		assert.ok(result.success);
+		const windows = calls.filter(c => c.url.includes("billingUsage")).map(c => new URL(c.url, "http://localhost").searchParams);
+		assert.equal(windows.length, 12);
+		let cursor = Date.parse("2026-01-01");
+		for (const w of windows.sort((a,b) => a.get("startTime")!.localeCompare(b.get("startTime")!))) {
+			assert.equal(Date.parse(w.get("startTime")!), cursor);
+			const next = Date.parse(w.get("endTime")!);
+			assert.ok(next > cursor && next - cursor <= 31 * 86400000);
+			cursor = next;
+		}
+		assert.equal(cursor, Date.parse("2027-01-01"));
+		assert.equal(result.data.totalTokens, 144);
+		assert.equal(result.data.spendUsd, denied ? null : 24);
+		assert.deepEqual(result.data.byModel.map(m => m.spendUsd), [null, null, denied ? null : 12]);
+	});
+	it("renders before billing, reuses pending and settled periods, suppresses late results", { timeout: 3000 }, async t => {
+		const { loadDashboard } = await import("../src/fireworks-api");
+		assert.equal(typeof loadDashboard, "function");
+		const controller = new AbortController();
+		const bill = deferred<Response>();
+		const started = deferred<void>();
+		const ready = deferred<void>();
+		const finished = deferred<void>();
+		t.after(() => { controller.abort(); bill.resolve({ body: {} }); });
+		responder = url => {
+			if (url === "/v1/accounts") return { body: { accounts: [{ name: "accounts/a" }] } };
+			if (url.includes("billing/summary")) { started.resolve(); return bill.promise; }
+			if (url.includes("billingUsage")) return { body: { serverlessCosts: [{ promptTokens: 42 }] } };
+			return { status: 403, body: {} };
+		};
+		let updates = 0;
+		const select = loadDashboard("test", controller.signal, state => {
+			updates++;
+			if (state.report?.tokens?.totalTokens === 42 && state.balanceUsd === null && state.monthBudgetUsd === null) ready.resolve();
+			if (state.report?.spendUsd === 3) finished.resolve();
+		});
+		await Promise.all([started.promise, ready.promise]);
+		assert.equal(calls.length, 5);
+		select("month");
+		bill.resolve({ body: { lineItems: [{ totalCost: { units: 3 } }] } });
+		await finished.promise;
+		select("month");
+		assert.equal(calls.length, 5);
+		select("week");
+		controller.abort();
+		const count = updates;
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(updates, count);
+	});
+	it("retries only the transient billing window, never a permanent denial", async () => {
+		responder = () => calls.length === 1 ? { status: 503, body: {} } : { body: { lineItems: [] } };
+		assert.equal((await fetchSpendUsd("test", "accounts/a", range)).totalUsd, 0);
+		assert.equal(calls.length, 2);
+		responder = () => ({ status: 403, body: {} });
+		await assert.rejects(fetchSpendUsd("test", "accounts/a", range));
+		assert.equal(calls.length, 3);
+	});
+	it("does not leak an echoed credential through an error", async () => {
+		responder = () => ({ status: 401, body: { message: "invalid fw_secret_123" } });
+		await assert.rejects(resolveAccount("fw_secret_123"), e => e instanceof Error && !e.message.includes("fw_secret_123"));
+	});
+	it("isolates late errors, shares in-flight periods and skips superseded long-range selections", { timeout: 3000 }, async t => {
+		const { loadDashboard } = await import("../src/fireworks-api");
+		const controller = new AbortController();
+		const pending = deferred<Response>(), started = deferred<void>(), loaded = deferred<void>();
+		const returned = deferred<void>();
+		t.after(() => { controller.abort(); pending.resolve({ body: {} }); });
+		let tokenCalls = 0, displayed = "";
+		responder = url => {
+			if (url === "/v1/accounts") return { body: { accounts: [{ name: "accounts/a" }] } };
+			if (!url.includes("billingUsage")) return { body: {} };
+			if (++tokenCalls === 1) return { body: { serverlessCosts: [{ promptTokens: 42 }] } };
+			started.resolve();
+			return pending.promise;
+		};
+		const select = loadDashboard("test", controller.signal, ({ report }) => {
+			displayed = report?.error ?? String(report?.tokens?.totalTokens);
+			if (displayed === "42") loaded.resolve();
+			if (displayed === "week failed") returned.resolve();
+		});
+		await loaded.promise;
+		select("90d"); select("365d"); select("week");
+		await started.promise;
+		select("month"); select("week"); select("month");
+		pending.resolve({ status: 403, body: { message: "week failed" } });
+		await resolveAccount("barrier"); // a full loopback round trip after releasing the response
+		assert.equal(displayed, "42");
+		select("week");
+		await returned.promise;
+		select("month");
+		assert.equal(displayed, "42");
+		assert.equal(tokenCalls, 2);
+	});
+});
+
+const { registerQuotasCommand } = await import("../extensions/command");
+const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+registerQuotasCommand({ registerCommand(name, command) { commands.set(name, command); } } as ExtensionAPI);
+
+it("registers only /fw and filters labeled completions after Space", async () => {
+	assert.deepEqual([...commands.keys()], ["fw"]);
+	const complete = commands.get("fw")!.getArgumentCompletions!;
+	for (const prefix of ["", "te", " test-k"]) {
+		const items = await complete(prefix);
+		assert.equal(items?.[0].value, "test-key");
+		assert.match(items![0].label, /test-key/);
+		assert.match(items![0].description!, /key/i);
+	}
+	for (const prefix of ["quota", "test-key fw_secret"]) assert.equal(await complete(prefix), null);
+});
+
+it("uses the configured, prompted or scripted key without changing credentials", async () => {
+	responder = url => ({ body: url === "/v1/accounts" ? { accounts: [{ name: "accounts/example" }] } : {} });
+	let active = "fw_configured", prompted = "fw_prompted", notification = "";
+	const ctx = {
+		modelRegistry: { getApiKeyForProvider: (provider: string) => provider === "fireworks" && active },
+		ui: { custom: () => undefined, input: () => prompted, notify: (s: string) => { notification = s; } },
+	} as unknown as ExtensionCommandContext;
+	const run = (args: string) => commands.get("fw")!.handler(args, ctx);
+	for (const [args, key] of [["", active], ["test-key", prompted], ["test-key fw_inline", "fw_inline"]]) {
+		await run(args);
+		assert.equal(calls.length, 5);
+		assert.ok(calls.every(c => c.auth === `Bearer ${key}`));
+		assert.equal(JSON.parse(notification).account.id, "example");
+		assert.ok(!notification.includes(key));
+		calls.length = 0;
+	}
+	active = prompted = "";
+	await run(""); assert.match(notification, /FIREWORKS_API_KEY/);
+	await run("test-key"); assert.match(notification, /Cancelled/);
+	await run("bad"); assert.match(notification, /Usage: \/fw/);
+	assert.equal(calls.length, 0);
 });

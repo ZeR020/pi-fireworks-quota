@@ -1,7 +1,7 @@
 {
   "name": "pi-fireworks-quota",
-  "version": "0.1.4",
-  "description": "Pi commands /fireworks:quota and /fireworks:test-key — Fireworks AI balance, spend, tokens, and limits",
+  "version": "0.2.0",
+  "description": "Fireworks AI quota dashboard for Pi: check balance, spending, token usage, cache efficiency and per-model costs with /fw.",
   "license": "MIT",
   "author": "ZeR020",
   "type": "module",
@@ -9,7 +9,14 @@
     "pi-package",
     "pi-extension",
     "pi",
-    "fireworks"
+    "pi-coding-agent",
+    "fireworks",
+    "fireworks-ai",
+    "quota",
+    "token-usage",
+    "billing",
+    "cost-tracking",
+    "terminal-dashboard"
   ],
   "homepage": "https://github.com/ZeR020/pi-fireworks-quota#readme",
   "repository": {
@@ -54,8 +61,8 @@
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.3.0",
-    "@earendil-works/pi-tui": "1.3.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^26.6.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"

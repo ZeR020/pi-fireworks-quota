@@ -1,5 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { setTimeout as delay } from "node:timers/promises";
 import { moneyToNumber, shortModelName } from "./format";
 import type { ModelUsage } from "./types";
 
@@ -61,7 +62,7 @@ function get<T>(
 							// non-JSON error body
 						}
 						const err = new Error(
-							detail || `Fireworks API error (HTTP ${status})`,
+							String(detail).replaceAll(apiKey, "[redacted]") || `Fireworks API error (HTTP ${status})`,
 						);
 						// 4xx (except 429) are permanent — retrying wastes seconds.
 						if (status < 500 && status !== 429) {
@@ -83,6 +84,16 @@ function get<T>(
 	});
 }
 
+// Retry only the affected billing window, never the whole historical report.
+async function billing<T>(path: string, key: string, signal?: AbortSignal): Promise<T> {
+	for (let attempt = 0; ; attempt++) {
+		try { return await get<T>(path, key, signal); }
+		catch (err) {
+			if (signal?.aborted || attempt >= 2 || (err as { permanent?: boolean }).permanent) throw err;
+			await delay(200 * (attempt + 1), undefined, { signal });
+		}
+	}
+}
 function query(params: Record<string, string>): string {
 	const s = new URLSearchParams(params).toString();
 	return s ? `?${s}` : "";
@@ -121,16 +132,11 @@ type ResolvedAccount = {
 	state: string;
 };
 
-/** Process-lifetime cache keyed by api key tail — skips ListAccounts on refresh. */
-const accountCache = new Map<string, ResolvedAccount>();
 
 export async function resolveAccount(
 	apiKey: string,
 	signal?: AbortSignal,
 ): Promise<ResolvedAccount> {
-	const cacheKey = apiKey.length <= 8 ? apiKey : apiKey.slice(-8);
-	const hit = accountCache.get(cacheKey);
-	if (hit) return hit;
 
 	const response = await get<{
 		accounts?: Array<{
@@ -149,7 +155,6 @@ export async function resolveAccount(
 		email: acc?.email ?? "",
 		state: stateLabel(acc?.state),
 	};
-	accountCache.set(cacheKey, resolved);
 	return resolved;
 }
 
@@ -168,87 +173,54 @@ export async function fetchBalanceUsd(
 	return moneyToNumber(balance.money ?? balance) ?? null;
 }
 
+// Keep two adjacent windows in flight per metric; a failed window invalidates
+// the entire metric. Only the aggregated model map survives each batch.
+async function windows(range: DateRange, read: (startTime: string, endTime: string) => Promise<void>) {
+	const step = 31 * 86_400_000;
+	const end = range.end.getTime();
+	const part = (t: number) => read(new Date(t).toISOString(), new Date(Math.min(t + step, end)).toISOString());
+	for (let t = range.start.getTime(); t < end; t += 2 * step) {
+		await Promise.all([part(t), t + step < end && part(t + step)]);
+	}
+}
 export async function fetchTokenUsage(
 	apiKey: string,
 	accountName: string,
 	range: DateRange,
 	signal?: AbortSignal,
-): Promise<{
-	rangeStart: string;
-	rangeEnd: string;
-	totalTokens: number;
-	byModel: ModelUsage[];
-	promptTokens: number;
-	completionTokens: number;
-	cachedPromptTokens: number;
-	uncachedPromptTokens: number;
-}> {
-	const response = await get<{
-		serverlessCosts?: Array<{
-			modelName?: string;
-			group?: Record<string, string>;
-			promptTokens?: string | number;
-			completionTokens?: string | number;
-			cachedPromptTokens?: string | number;
-			uncachedPromptTokens?: string | number;
-		}> | null;
-	}>(
-		`/v1/accounts/${lastPart(accountName)}/billingUsage${query({
-			startTime: range.start.toISOString(),
-			endTime: range.end.toISOString(),
-			usageType: "SERVERLESS",
-			timezone: "UTC",
-			groupBy: "model_name",
-		})}`,
-		apiKey,
-		signal,
-	);
-
-	const byModelMap = new Map<string, ModelUsage>();
-	for (const row of response.serverlessCosts ?? []) {
-		const model = row.group?.model_name || row.modelName || "unknown";
-		const prev = byModelMap.get(model) ?? {
-			model,
-			promptTokens: 0,
-			completionTokens: 0,
-			cachedPromptTokens: 0,
-			uncachedPromptTokens: 0,
-			spendUsd: null,
-		};
-		prev.promptTokens += num(row.promptTokens);
-		prev.completionTokens += num(row.completionTokens);
-		prev.cachedPromptTokens += num(row.cachedPromptTokens);
-		prev.uncachedPromptTokens += num(row.uncachedPromptTokens);
-		byModelMap.set(model, prev);
-	}
-
-	const byModel = [...byModelMap.values()].sort(
-		(a, b) =>
-			b.promptTokens + b.completionTokens -
-			(a.promptTokens + a.completionTokens),
-	);
-
-	let promptTokens = 0;
-	let completionTokens = 0;
-	let cachedPromptTokens = 0;
-	let uncachedPromptTokens = 0;
+) {
+	const models = new Map<string, ModelUsage>();
+	await windows(range, async (startTime, endTime) => {
+		const params = query({ startTime, endTime, usageType: "SERVERLESS", timezone: "UTC", groupBy: "model_name" });
+		const response = await get<{ serverlessCosts?: Array<{
+			modelName?: string; group?: Record<string, string>;
+			promptTokens?: string | number; completionTokens?: string | number;
+			cachedPromptTokens?: string | number; uncachedPromptTokens?: string | number;
+		}> }>(`/v1/accounts/${lastPart(accountName)}/billingUsage${params}`, apiKey, signal);
+		for (const row of response.serverlessCosts ?? []) {
+			const model = row.group?.model_name || row.modelName || "unknown";
+			let m = models.get(model);
+			if (!m) {
+				m = { model, promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, uncachedPromptTokens: 0, spendUsd: null };
+				models.set(model, m);
+			}
+			m.promptTokens += num(row.promptTokens);
+			m.completionTokens += num(row.completionTokens);
+			m.cachedPromptTokens += num(row.cachedPromptTokens);
+			m.uncachedPromptTokens += num(row.uncachedPromptTokens);
+		}
+	});
+	const byModel = [...models.values()].sort((a, b) =>
+		b.promptTokens + b.completionTokens - a.promptTokens - a.completionTokens || a.model.localeCompare(b.model));
+	let promptTokens = 0, completionTokens = 0, cachedPromptTokens = 0, uncachedPromptTokens = 0;
 	for (const m of byModel) {
 		promptTokens += m.promptTokens;
 		completionTokens += m.completionTokens;
 		cachedPromptTokens += m.cachedPromptTokens;
 		uncachedPromptTokens += m.uncachedPromptTokens;
 	}
-
-	return {
-		rangeStart: range.startIso,
-		rangeEnd: range.endIso,
-		totalTokens: promptTokens + completionTokens,
-		byModel,
-		promptTokens,
-		completionTokens,
-		cachedPromptTokens,
-		uncachedPromptTokens,
-	};
+	return { rangeStart: range.startIso, rangeEnd: range.endIso, byModel,
+		totalTokens: promptTokens + completionTokens, promptTokens, completionTokens, cachedPromptTokens, uncachedPromptTokens };
 }
 
 export async function fetchQuotas(
@@ -290,35 +262,23 @@ export async function fetchSpendUsd(
 	range: DateRange,
 	signal?: AbortSignal,
 ): Promise<{ totalUsd: number; byModel: Map<string, number> }> {
-	const response = await get<{
-		lineItems?: Array<{
-			groupingKey?: string;
-			groupingValue?: string;
-			totalCost?: MoneyJson | null;
-		}> | null;
-	}>(
-		`/v1/accounts/${lastPart(accountName)}/billing/summary${query({
-			startTime: range.start.toISOString(),
-			endTime: range.end.toISOString(),
-		})}`,
-		apiKey,
-		signal,
-	);
-
-	const items = response.lineItems ?? [];
-	// Prefer model_bucket rows only — avoids double-counting rollup lines.
-	const modelRows = items.filter((i) => i.groupingKey === "model_bucket");
-	const rows = modelRows.length > 0 ? modelRows : items;
-
-	let totalUsd = 0;
 	const byModel = new Map<string, number>();
-	for (const item of rows) {
-		const amount = moneyToNumber(item.totalCost);
-		if (amount === undefined) continue;
-		totalUsd += amount;
-		const label = item.groupingValue || "other";
-		byModel.set(label, (byModel.get(label) ?? 0) + amount);
-	}
+	let totalUsd = 0;
+	await windows(range, async (startTime, endTime) => {
+		const path = `/v1/accounts/${lastPart(accountName)}/billing/summary${query({ startTime, endTime })}`;
+		const { lineItems } = await billing<{ lineItems?: Array<{
+			groupingKey?: string; groupingValue?: string; totalCost?: MoneyJson | null;
+		}> }>(path, apiKey, signal);
+		const items = lineItems ?? [];
+		const buckets = items.filter(i => i.groupingKey === "model_bucket");
+		for (const item of buckets.length ? buckets : items) {
+			const amount = moneyToNumber(item.totalCost);
+			if (amount === undefined) throw new Error("Incomplete billing summary");
+			totalUsd += amount;
+			const label = item.groupingValue;
+			if (label && buckets.length) byModel.set(label, (byModel.get(label) ?? 0) + amount);
+		}
+	});
 	return { totalUsd, byModel };
 }
 
@@ -327,23 +287,17 @@ export function attachSpendToModels(
 	byModel: ModelUsage[],
 	spendByLabel: Map<string, number>,
 ): ModelUsage[] {
-	const spendByNorm = new Map<string, number>();
+	const prices = new Map<string, number | null>();
 	for (const [label, usd] of spendByLabel) {
-		const k = normModelLabel(label);
-		if (!k) continue;
-		spendByNorm.set(k, (spendByNorm.get(k) ?? 0) + usd);
+		const id = normModelLabel(label);
+		if (id) prices.set(id, prices.has(id) ? null : usd);
 	}
-
-	return byModel
-		.map((m) => {
-			const spend = spendByNorm.get(normModelLabel(m.model));
-			return { ...m, spendUsd: spend ?? null };
-		})
-		.sort(
-			(a, b) =>
-				(b.spendUsd ?? 0) - (a.spendUsd ?? 0) ||
-				b.promptTokens +
-					b.completionTokens -
-					(a.promptTokens + a.completionTokens),
-		);
+	// Multiple model paths can have the same billing label. Never charge it twice.
+	const seen = new Set<string>();
+	const ids = byModel.map(({ model }) => normModelLabel(model));
+	for (const id of ids) {
+		if (seen.has(id)) prices.delete(id);
+		seen.add(id);
+	}
+	return byModel.map((m, i) => ({ ...m, spendUsd: prices.get(ids[i]) ?? null }));
 }
