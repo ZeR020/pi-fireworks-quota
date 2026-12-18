@@ -20,7 +20,7 @@ pi install git:github.com/ZeR020/pi-fireworks-quota
 
 ## Usage
 
-Configure Fireworks in Pi's `auth.json` or set `FIREWORKS_API_KEY`. Run `/fw` to open the dashboard. Type `/fw` then Space to see and filter the `test-key` suggestion.
+Configure Fireworks in Pi's `auth.json` or set `FIREWORKS_API_KEY`. Run `/fw` to open the dashboard. Type `/fw` then Space to see and filter the `test-key` suggestion. Legacy prefixes such as `/fireworks` and `/fireworks:test-key` also suggest the corresponding `/fw` command; the old command names are not registered.
 
 `/fw test-key` prompts for another key without saving it or changing the active key. Scripts can use `/fw test-key <key>`; prefer the prompt to keep secrets out of command history.
 
