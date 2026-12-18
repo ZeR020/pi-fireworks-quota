@@ -1,6 +1,6 @@
 {
   "name": "pi-fireworks-quota",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Fireworks AI quota dashboard for Pi: check balance, spending, token usage, cache efficiency and per-model costs with /fw.",
   "license": "MIT",
   "author": "ZeR020",
