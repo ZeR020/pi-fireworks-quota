@@ -61,7 +61,7 @@ export class QuotasComponent {
 	render(columns: number) {
 		const width = Math.min(columns, 104);
 		const rows = this.tui.terminal.rows;
-		const border = rows > 3 ? this.border.render(width) : [];
+		const border = rows > 3 ? this.border.render(columns) : [];
 		const view = dashboard(this.theme, this.state, this.tab, this.period, this.scroll,
 			width, rows - 2 * border.length, this.loader?.render(Math.max(1, width - 4)));
 		this.maxScroll = view.maxScroll;
