@@ -1,6 +1,7 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { setTimeout as delay } from "node:timers/promises";
+import { fetchGatewayBalance } from "./fireworks-balance";
 import { moneyToNumber, shortModelName } from "./format";
 import type { ModelUsage } from "./types";
 
@@ -17,10 +18,8 @@ const BASE_URL = new URL(
 const transport =
 	BASE_URL.protocol === "http:" ? httpRequest : httpsRequest;
 
-// Fireworks removed API-key auth from the gRPC gateway (every x-api-key call
-// returns 13 INTERNAL since Oct 2026); the documented REST control plane at
-// api.fireworks.ai/v1 is the only API-key path. Bearer auth per
-// docs.fireworks.ai/api-reference.
+// Account, usage and quota APIs use REST Bearer auth. Remaining credits
+// are read separately through the Fireworks GetBalance RPC.
 //
 // Transport uses node:https with family: 4 — fetch's Happy Eyeballs kills any
 // address attempt slower than 250ms (autoSelectFamilyAttemptTimeout), which
@@ -163,8 +162,8 @@ export async function fetchBalanceUsd(
 	accountName: string,
 	signal?: AbortSignal,
 ): Promise<number | null> {
-	// shortcut: :getBalance is undocumented and 403s for most API keys, so
-	// balance soft-fails to null; revisit if Fireworks documents a balance API.
+	// Never forward credentials configured for a proxy or test server to Fireworks.
+	if (BASE_URL.href === "https://api.fireworks.ai/") return fetchGatewayBalance(apiKey, accountName, signal);
 	const balance = await get<MoneyJson & { money?: MoneyJson | null }>(
 		`/v1/accounts/${lastPart(accountName)}:getBalance`,
 		apiKey,

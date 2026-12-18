@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, it } from "node:test";
 import { createServer, type Server } from "node:http";
+import http2 from "node:http2";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 const calls: Array<{ url: string; auth?: string }> = [];
@@ -51,6 +52,61 @@ function deferred<T>() {
 	const promise = new Promise<T>(done => { resolve = done; });
 	return { resolve, promise };
 }
+
+it("reads actual USD credits from GetBalance, not the monthly quota", { timeout: 4000 }, async t => {
+	const gateway = http2.createServer();
+	await new Promise<void>(done => gateway.listen(0, "127.0.0.1", done));
+	t.after(() => gateway.close());
+	const address = gateway.address();
+	assert.ok(address && typeof address === "object");
+	const connect = http2.connect;
+	t.mock.method(http2, "connect", (host: string) => {
+		assert.equal(host, "https://gateway.fireworks.ai");
+		return connect(`http://127.0.0.1:${address.port}`);
+	});
+	let response = "000000000e0a0c0a03555344100c1880e59a77"; // USD 12.25
+	let status = "0";
+	const received = deferred<void>();
+	gateway.on("stream", (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
+		assert.equal(headers[":path"], "/gateway.Gateway/GetBalance");
+		assert.equal(headers["x-api-key"], "synthetic");
+		assert.equal(headers["content-type"], "application/grpc");
+		const chunks: Buffer[] = [];
+		stream.on("data", b => chunks.push(Buffer.from(b)));
+		stream.on("end", () => {
+			assert.equal(Buffer.concat(chunks).toString("hex"), "000000000c0a0a6163636f756e74732f61");
+			if (status === "pending") return received.resolve();
+			stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+			stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": status }));
+			stream.end(Buffer.from(response, "hex"));
+		});
+	});
+	// Import with the default base without changing the loopback REST client's configuration.
+	const base = process.env.FIREWORKS_API_BASE!;
+	delete process.env.FIREWORKS_API_BASE;
+	const modulePath = "../src/fireworks-rest.ts?default-base";
+	const official: typeof import("../src/fireworks-rest") = await import(modulePath)
+		.finally(() => { process.env.FIREWORKS_API_BASE = base; });
+	const read = (signal?: AbortSignal) => official.fetchBalanceUsd("synthetic", "accounts/a", signal);
+	assert.equal(await read(), 12.25);
+	response = "00000000070a050a03555344";
+	assert.equal(await read(), 0);
+	status = "7";
+	assert.equal(await read(), null);
+	status = "0";
+	for (response of ["", "00000000020a00", "00000000070a050a03455552", "00000000070a05"]) assert.equal(await read(), null);
+	status = "pending";
+	const controller = new AbortController();
+	const pending = read(controller.signal);
+	await received.promise;
+	controller.abort();
+	assert.equal(await pending, null);
+	assert.equal(calls.length, 0);
+	const proxy = await import("../src/fireworks-rest");
+	responder = () => ({ body: { money: { units: 8 } } });
+	assert.equal(await proxy.fetchBalanceUsd("proxy-key", "accounts/a"), 8);
+	assert.deepEqual(calls, [{ url: "/v1/accounts/a:getBalance", auth: "Bearer proxy-key" }]);
+});
 describe("rest control plane", () => {
 	it("resolves the account via GET /v1/accounts with Bearer auth", async () => {
 		responder = () => ({
