@@ -36,7 +36,9 @@ describe("River-style Fireworks dashboard", () => {
 			for (let tab = 0; tab < 4; tab++) {
 				const lines = p.render(width);
 				assert.ok(lines.length <= 30);
-				for (const line of lines) assert.ok(visibleWidth(line) <= Math.min(104, width), line);
+				assert.equal(visibleWidth(lines[0]), width, "top border");
+				assert.equal(visibleWidth(lines.at(-1)!), width, "bottom border");
+				for (const line of lines.slice(1, -1)) assert.ok(visibleWidth(line) <= Math.min(104, width), line);
 				p.handleInput("\t");
 			}
 		}
