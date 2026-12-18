@@ -37,6 +37,8 @@ Use **Tab / Shift+Tab** to switch tabs, **↑ / ↓** to scroll, **r** to refres
 
 ### Data and permissions
 
-The extension reads the Fireworks REST API for the account associated with your key. Token counts cover serverless usage; billing summaries may include other activity. The dashboard shows `…` while loading and `—` when data is unavailable, including denied access to the undocumented `:getBalance` endpoint. A missing or ambiguous billing label won't be assigned to a model.
+**Balance** is the remaining prepaid USD credit reported by Fireworks, not the monthly spending limit minus usage. The extension reads it directly from `gateway.fireworks.ai` over HTTP/2 (`GetBalance`), with no CLI required. Custom `FIREWORKS_API_BASE` hosts use their own REST balance endpoint instead. The dashboard shows `…` while loading and `—` when a value is unavailable.
+
+Account, quota and usage data come from the Fireworks REST API. Token counts cover serverless usage; billing summaries may include other activity. A missing or ambiguous billing label won't be assigned to a model.
 
 Dashboard adapted from [pi-river](https://github.com/ZeR020/pi-river) (MIT, © 2026 ZeR020).
